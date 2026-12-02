@@ -152,8 +152,6 @@ let holdBars = 0;
 let coreCooldownUntil = -1;
 let fillerCooldownUntil = -1;
 let coreEntries: number[] = [];
-/** Consecutive bars with ret1 <= CORE_DOWN_BAR_BPS (for the core exit). */
-let downBars = 0;
 /** Mode of the buy whose fills we are waiting for (set when buys are sent). */
 let pendingBuyMode: Mode | null = null;
 /** Buy slices still in flight (filled or rejected). */
@@ -217,8 +215,6 @@ function pushBar(bar: Bar): void {
   const h = Number(bar.h) / 1e5;
   const l = Number(bar.l) / 1e5;
   const prev = closes.length > 0 ? closes[closes.length - 1]! : c;
-  if (prev > 0 && retBps(c, prev) <= CORE_DOWN_BAR_BPS) downBars++;
-  else downBars = 0;
   closes.push(c);
   if (closes.length > 120) closes.shift();
   if (prev > 0) {
@@ -421,7 +417,6 @@ await runBars({
           }
           mode = 'FLAT';
           forceSellNext = false;
-          downBars = 0;
           entryPrice = 0;
           peakPrice = 0;
           peakPnlBps = 0;
