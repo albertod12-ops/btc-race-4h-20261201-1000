@@ -139,6 +139,8 @@ function clamp(x: number, lo: number, hi: number): number {
 }
 
 const closes: number[] = [];
+/** Highs of the last 30 bars (for the SLOW_GRIND 20-bar breakout). */
+const highs: number[] = [];
 const emaFast: Ema = { span: EMA_FAST, warm: [], value: null };
 const emaSlow: Ema = { span: EMA_SLOW, warm: [], value: null };
 const emaFastHist: number[] = [];
@@ -232,6 +234,8 @@ function pushBar(bar: Bar): void {
   const prev = closes.length > 0 ? closes[closes.length - 1]! : c;
   closes.push(c);
   if (closes.length > 120) closes.shift();
+  highs.push(h);
+  if (highs.length > 30) highs.shift();
   if (prev > 0) {
     const tr = (Math.max(h - l, Math.abs(h - prev), Math.abs(l - prev)) / prev) * 10000;
     trBpsArr.push(tr);
@@ -263,6 +267,50 @@ function retAt(back: number): number | null {
   const b = closeAt(back + 1);
   if (a === null || b === null) return null;
   return retBps(a, b);
+}
+
+/** Efficiency ratio over the last 20 bars (net move / path length). */
+function er20(): number | null {
+  const n = closes.length;
+  if (n < 21) return null;
+  const net = Math.abs(closes[n - 1]! - closes[n - 21]!);
+  let path = 0;
+  for (let k = n - 20; k < n; k++) path += Math.abs(closes[k]! - closes[k - 1]!);
+  return path > 0 ? net / path : 0;
+}
+
+/**
+ * SLOW_GRIND: second, orthogonal entry path (v3c). Fires only on a clean,
+ * efficient slow grind — close above the 20-bar high, ER20 >= 0.60, a
+ * 20-bar gain of >= 30 bps that is NOT a chase (30-bar gain <= 45 bps
+ * STATIC), no 60-bar downtrend, EMA fast above slow, and the closing bar
+ * not red. Shares the core loss budget, hibernation, cooldown and the
+ * 3-entries-per-240-bars cap with the core path, and exits through the
+ * identical CORE exit machine. FLAT only, never while hibernating.
+ */
+function slowGrindEntryOk(state: BarsState, seq: number): boolean {
+  if (mode !== 'FLAT' || seq < 21 || seq < coreCooldownUntil) return false;
+  if (coreHibernated) return false;
+  const now = closes[closes.length - 1]!;
+  if (highs.length < 21) return false;
+  // 20 bars BEFORE the current bar: including the current high would make
+  // now > maxHigh20 impossible (off-by-one that would silently kill this path).
+  const maxHigh20 = Math.max(...highs.slice(-21, -1));
+  if (!(now > maxHigh20)) return false;
+  const er = er20();
+  if (er === null || er < 0.60) return false;
+  const c20 = closeAt(20);
+  if (c20 === null || retBps(now, c20) < 30) return false;
+  const c30 = closeAt(30);
+  if (c30 === null || retBps(now, c30) > 45) return false;
+  const c60 = closeAt(60);
+  if (c60 !== null && retBps(now, c60) < RET60_MIN_BPS) return false;
+  if (emaFast.value === null || emaSlow.value === null || !(emaFast.value > emaSlow.value)) return false;
+  const c1 = closeAt(1);
+  if (c1 === null || retBps(now, c1) < 0) return false;
+  coreEntries = coreEntries.filter((s) => s > seq - RACE_BARS);
+  if (coreEntries.length >= CORE_MAX_PER_240) return false;
+  return true;
 }
 
 function coreEntryOk(state: BarsState, seq: number): boolean {
@@ -554,7 +602,7 @@ await runBars({
 
     // ---- entries ----
     if (mode === 'FLAT' && barsLeft > END_SELL_BARS + 1) {
-      if (barsLeft >= CORE_MIN_BARS_LEFT && coreEntryOk(state, seq)) {
+      if (barsLeft >= CORE_MIN_BARS_LEFT && (coreEntryOk(state, seq) || slowGrindEntryOk(state, seq))) {
         let notional = (state.equity * CORE_WEIGHT_BPS) / 10000n;
         const room = state.weightRoom(SYMBOL);
         if (notional > room) notional = room;
