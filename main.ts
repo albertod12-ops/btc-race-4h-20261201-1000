@@ -2,17 +2,19 @@
 //
 // v2 changes over v1 (Gemini 4 Neon High workflow, 1-2 Des 2026):
 // - Split-order core: one core buy/sell is sent as up to 9 slices in a single
-//   reply (each slice >= $105). grade-local step-0 test proved a partial sell
-//   and multi-order replies count toward the 20-trade guardrail (6 fills from
-//   3 buys + 3 sells, 0 rejected) at ~$0 extra cost (fee diff $0.000001 vs a
-//   whole-order control). One core round trip now yields ~18 fills, so the
-//   quota is met by 2 core RTs and no pacing filler has to touch the core.
+//   reply (each slice >= $101 buy / $102 sell). grade-local step-0 test proved
+//   a partial sell and multi-order replies count toward the 20-trade guardrail
+//   (6 fills from 3 buys + 3 sells, 0 rejected) at ~$0 extra cost (fee diff
+//   $0.000001 vs a whole-order control). One core round trip now yields
+//   ~18 fills, so the quota is met by 2 core RTs and no pacing filler has to
+//   touch the core.
 // - No-entry window opened: barsLeft >= 12 (was 60). Minutes 180-240 of the
 //   race coincide with US macro releases; v1 was blind there.
-// - Signal: flat-separated jump cluster + breakout-hold + volatility-adaptive
-//   thresholds (True-Range ATR-20, hard floors above the ~26 bps round-trip
-//   cost, caps so a macro spike cannot freeze the bot). Static bps thresholds
-//   overfit the dev window; ATR adapts when the 2 Dec regime differs.
+// - Signal: flat-separated jump cluster (confirming bar may sit at t-2 when
+//   the bar between is flat / not red) + volatility-adaptive thresholds
+//   (True-Range ATR-20, hard floors above the ~26 bps round-trip cost, caps
+//   so a macro spike cannot freeze the bot). Static bps thresholds overfit
+//   the dev window; ATR adapts when the 2 Dec regime differs.
 // - Exits: corrected ratchet (peak >= +70 bps -> floor stop +24 bps; peak >=
 //   +110 bps -> trail max(40, 4*ATR) from peak). Below peak +70: hard stop
 //   -50 bps + fast reversal exit (one jumpDown <= -25 bps, or a cumulative
@@ -22,16 +24,21 @@
 // - Dead timeout in two stages: hold >= 30 bars and pnl < +10 bps -> exit;
 //   hold >= 75 bars and pnl <= +30 bps -> exit; pnl > +30 bps never times out.
 // - Loss budget: core hibernates (CORE entries off) after 3 losing core RTs
-//   or -$35 cumulative realised core PnL. Hibernation NEVER touches the
-//   quota/pacing filler, so the guardrail cannot fail because of it.
+//   or -$35 cumulative realised core PnL within a rolling 240 bars.
+//   Hibernation NEVER touches the quota/pacing filler, so the guardrail
+//   cannot fail because of it.
 // - Bug fixes from v1: removed dead er20() (referenced undefined ER_LEN);
 //   pendingBuyMode / pendingPaced are now reset on rejected fills too (v1
 //   only reset them on filled, so a max_slippage/no_bar buy could wedge the
 //   state); sell-side mode transition waits until the position is actually
-//   empty, so a rejected sell slice cannot strand the bot in FLAT while
-//   still holding.
-// - Pyramiding is OFF in v2a (flag below). It is A/B-tested separately and
-//   only enabled if it wins on OOS + dev without trimming the right tail.
+//   empty (a zero-qty dust position also counts as empty: the local mirror
+//   leaves one, the real harness reports none), so a rejected sell slice
+//   cannot strand the bot in FLAT while still holding.
+// - Ablation history (grade-local, dev): v2a plumbing-only +$5.76 (18 fills,
+//   = v1); v2b + exits +$5.76 (same action log); v2c + ATR + cluster t-2
+//   +$5.30 (2 RTs, 36 fills). Cluster t-3 REJECTED (3 false breakouts on
+//   dev, -$10.16). Pyramiding 60%+36% A/B-tested and REJECTED (dev +$2.19,
+//   -$3.11 vs v2c); the code was reset to this v2c state.
 //
 // Microstructure finding on the dev window (unchanged from v1): the price
 // moves in discrete jumps (single +20..+44 bps bars) arranged in staircases
@@ -205,9 +212,17 @@ function atrBps(): number | null {
   return win.reduce((a, x) => a + x, 0) / win.length;
 }
 
-/** Entry thresholds (stage A: static v1 values; ATR-adaptive in stage C). */
+/** Adaptive entry thresholds (True-Range ATR-20, hard floors above the
+ * ~26 bps round-trip cost, caps so a macro spike cannot freeze the bot). */
 function thresholds(): { j1: number; jp: number; jb: number; cap: number } {
-  return { j1: 12, jp: 8, jb: 30, cap: 45 };
+  const atr = atrBps();
+  if (atr === null) return { j1: 12, jp: 8, jb: 30, cap: 45 };
+  return {
+    j1: clamp(1.6 * atr, 12, 30),
+    jp: clamp(1.0 * atr, 8, 20),
+    jb: clamp(3.8 * atr, 28, 65),
+    cap: clamp(5.5 * atr, 45, 95),
+  };
 }
 
 function pushBar(bar: Bar): void {
@@ -260,7 +275,12 @@ function coreEntryOk(state: BarsState, seq: number): boolean {
   const th = thresholds();
   const r1 = retBps(now, c1);
   const rPrev = retBps(c1, c2);
-  const jumpSeq = r1 >= th.j1 && rPrev >= th.jp;
+  const rT2 = retAt(2);
+  // Flat-separated jump cluster: the confirming strong bar may sit at t-2
+  // when the bar between is flat / not red (r >= -3 bps). t-3 was tested
+  // and REJECTED: it fired 3 false breakouts on dev (-$10.16 total).
+  const cluster = rPrev >= th.jp || (rT2 !== null && rT2 >= th.jp && rPrev >= -3);
+  const jumpSeq = r1 >= th.j1 && cluster;
   const jumpBig = r1 >= th.jb;
   if (!jumpSeq && !jumpBig) return false;
   const c60 = closeAt(60);
@@ -268,8 +288,7 @@ function coreEntryOk(state: BarsState, seq: number): boolean {
   // Do not chase: when the market already ran far in the last 30 bars the
   // jump is the top of a long run, not the start of a staircase (dev: the
   // three entries with ret30 > +45 bps lost -$8.5/-$9.0/-$10.0; entries at
-  // ret30 <= +31 bps won). A 10-bar cap was too blunt: it also blocked the
-  // good staircase entries at ret10 +63 (which had ret30 only +31).
+  // ret30 <= +31 bps won). Cap is adaptive but floored at the v1 value.
   const c30 = closeAt(30);
   if (c30 !== null && retBps(now, c30) > th.cap) return false;
   // At most CORE_MAX_PER_240 core entries in the last 240 scored bars.
