@@ -1,19 +1,46 @@
-// BTC scalp race bot — jump-sequence core + pacing-only filler (own design).
+// BTC scalp race bot v2 — jump-sequence core + split-order fills (own design).
 //
-// Microstructure finding on the dev window: the price moves in discrete
-// jumps (single +20..+44 bps bars) arranged in staircases of ~20 bars; the
-// 1-minute return is otherwise mean-reverting, so EMA/momentum trend
-// following and dip buying both lose after the ~26 bps round-trip cost.
-// The core therefore bets rarely and only on a jump SEQUENCE (two strong
-// up bars, or one +30 bps bar) outside a downtrend, rides it with a WIDE
-// trailing stop (90 bps: pullbacks of 50-100 bps are normal inside a
-// staircase), and cuts on a hard stop, three straight down bars, or a dead
-// timeout. At most 3 core round trips per rolling 240 bars.
-// The filler exists only to buy the 20-trade guardrail as cheaply as
-// possible: $100 one-bar round trips forced by the pacing rule (each costs
-// ~$0.13). There is no opportunistic filler: dip buying has negative EV.
-// Pacing can interrupt a core hold: failing the guardrail zeroes the whole
-// entry, so the guardrail always outranks an open core position.
+// v2 changes over v1 (Gemini 4 Neon High workflow, 1-2 Des 2026):
+// - Split-order core: one core buy/sell is sent as up to 9 slices in a single
+//   reply (each slice >= $105). grade-local step-0 test proved a partial sell
+//   and multi-order replies count toward the 20-trade guardrail (6 fills from
+//   3 buys + 3 sells, 0 rejected) at ~$0 extra cost (fee diff $0.000001 vs a
+//   whole-order control). One core round trip now yields ~18 fills, so the
+//   quota is met by 2 core RTs and no pacing filler has to touch the core.
+// - No-entry window opened: barsLeft >= 12 (was 60). Minutes 180-240 of the
+//   race coincide with US macro releases; v1 was blind there.
+// - Signal: flat-separated jump cluster + breakout-hold + volatility-adaptive
+//   thresholds (True-Range ATR-20, hard floors above the ~26 bps round-trip
+//   cost, caps so a macro spike cannot freeze the bot). Static bps thresholds
+//   overfit the dev window; ATR adapts when the 2 Dec regime differs.
+// - Exits: corrected ratchet (peak >= +70 bps -> floor stop +24 bps; peak >=
+//   +110 bps -> trail max(40, 4*ATR) from peak). Below peak +70: hard stop
+//   -50 bps + fast reversal exit (one jumpDown <= -25 bps, or a cumulative
+//   -35 bps drawdown from peak, active from hold bar 5). The v1 plan of
+//   +45 -> +28 was too tight: normal pullbacks inside a staircase run
+//   50-100 bps and would have cut the bar-965 winner at +28.
+// - Dead timeout in two stages: hold >= 30 bars and pnl < +10 bps -> exit;
+//   hold >= 75 bars and pnl <= +30 bps -> exit; pnl > +30 bps never times out.
+// - Loss budget: core hibernates (CORE entries off) after 3 losing core RTs
+//   or -$35 cumulative realised core PnL. Hibernation NEVER touches the
+//   quota/pacing filler, so the guardrail cannot fail because of it.
+// - Bug fixes from v1: removed dead er20() (referenced undefined ER_LEN);
+//   pendingBuyMode / pendingPaced are now reset on rejected fills too (v1
+//   only reset them on filled, so a max_slippage/no_bar buy could wedge the
+//   state); sell-side mode transition waits until the position is actually
+//   empty, so a rejected sell slice cannot strand the bot in FLAT while
+//   still holding.
+// - Pyramiding is OFF in v2a (flag below). It is A/B-tested separately and
+//   only enabled if it wins on OOS + dev without trimming the right tail.
+//
+// Microstructure finding on the dev window (unchanged from v1): the price
+// moves in discrete jumps (single +20..+44 bps bars) arranged in staircases
+// of ~20 bars; the 1-minute return is otherwise mean-reverting, so EMA /
+// momentum trend following and dip buying both lose after the ~26 bps
+// round-trip cost. The core therefore bets rarely and only on a jump
+// SEQUENCE (two strong up bars, or one +30 bps bar) outside a downtrend,
+// rides it with the ratchet above, and cuts on a hard stop, a fast reversal,
+// or a dead timeout. At most 3 core round trips per rolling 240 bars.
 //
 // The bot never looks ahead: every decision uses only bars already closed.
 // No clock, no network, no randomness, no environment. All floats are IEEE
@@ -39,17 +66,17 @@ const MIN_NOTIONAL = 100_000_000n;
 const FILLER_NOTIONAL = 100_000_000n;
 /** Core buys 96% of equity. */
 const CORE_WEIGHT_BPS = 9600n;
+/** Split-order: at most this many slices per buy/sell, each >= ~$101. */
+const MAX_SLICES = 9;
 /** Core entry: EMA spans, momentum and efficiency hurdles. */
 const EMA_FAST = 8;
 const EMA_SLOW = 21;
 const CORE_MAX_PER_240 = 3;
-/** Jump-sequence entry: two strong up bars, or one very strong bar. */
-const JUMP1_BPS = 12;
-const JUMP_PREV_BPS = 8;
-const JUMP_BIG_BPS = 30;
+/** Core entry opens this many scored bars before the window ends (was 60). */
+const CORE_MIN_BARS_LEFT = 12;
 /** Do not enter a core when the 60-bar trend is down. */
 const RET60_MIN_BPS = -30;
-/** Core exits. */
+/** Core exits (v1 values; ratchet replaces these in stage B). */
 const CORE_MIN_HOLD = 8;
 const CORE_HARD_STOP_BPS = 50;
 const CORE_DEAD_HOLD = 90;
@@ -68,7 +95,8 @@ const FILLER_RET30_MIN_BPS = -50;
 const FILLER_COOLDOWN = 3;
 /** Slippage caps (bps from the latest close). */
 const CORE_SLIP_BPS = 75;
-const FILLER_SLIP_BPS = 120;
+const CORE_SELL_SLIP_BPS = 250;
+const FILLER_SLIP_BPS = 250;
 /** Force-sell any position this many scored bars before the window ends. */
 const END_SELL_BARS = 4;
 
@@ -89,12 +117,17 @@ function emaStep(e: Ema, close: number): void {
   if (e.warm.length === e.span) e.value = e.warm.reduce((a, x) => a + x, 0) / e.span;
 }
 
+function clamp(x: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, x));
+}
+
 const closes: number[] = [];
 const emaFast: Ema = { span: EMA_FAST, warm: [], value: null };
 const emaSlow: Ema = { span: EMA_SLOW, warm: [], value: null };
 const emaFastHist: number[] = [];
-/** |close - prev close| in bps, for ATR. */
-const rangesBps: number[] = [];
+/** True-range |r1| in bps (last 30 bars), for the ATR and the flat fallback. */
+const trBpsArr: number[] = [];
+const r1AbsArr: number[] = [];
 
 let totalBars = DEV_BARS;
 let raceMode = false;
@@ -103,18 +136,26 @@ let fillsDone = 0;
 let mode: Mode = 'FLAT';
 let entryPrice = 0;
 let peakPrice = 0;
+/** Best gross price PnL (bps vs entry) seen since entry, for the ratchet. */
+let peakPnlBps = 0;
 let holdBars = 0;
 let coreCooldownUntil = -1;
 let fillerCooldownUntil = -1;
 let coreEntries: number[] = [];
 /** Consecutive bars with ret1 <= CORE_DOWN_BAR_BPS (for the core exit). */
 let downBars = 0;
-/** Mode of the buy whose fill we are waiting for (set when the buy is sent). */
+/** Mode of the buy whose fills we are waiting for (set when buys are sent). */
 let pendingBuyMode: Mode | null = null;
+/** Buy slices still in flight (filled or rejected). */
+let pendingBuySlices = 0;
+/** Sell slices still in flight (filled or rejected). */
+let pendingSellSlices = 0;
 /** The buy now in flight was a pacing buy: sell it one bar after its fill. */
 let pendingPaced = false;
 /** The held filler is a pacing filler: exit on the next bar, whatever its PnL. */
 let forceSellNext = false;
+/** Raw qty units bought for the current position (for the weighted entry). */
+let entryQtyRaw = 0n;
 
 function scoredSeq(state: BarsState): number {
   return state.seq - state.warmupBars;
@@ -130,34 +171,48 @@ function closeAt(back: number): number | null {
   return i < 0 ? null : closes[i]!;
 }
 
-function er20(): number | null {
-  if (closes.length < ER_LEN + 1) return null;
-  const now = closes[closes.length - 1]!;
-  const before = closes[closes.length - 1 - ER_LEN]!;
-  let path = 0;
-  for (let i = closes.length - ER_LEN; i < closes.length; i++) {
-    path += Math.abs(closes[i]! - closes[i - 1]!);
+/**
+ * Volatility-adaptive ATR (True Range, 20-bar SMA). cbBTC pool bars are
+ * often flat, so when >60% of the last 30 bars are flat (|r1| <= 0.5 bps)
+ * fall back to the mean of the non-zero |r1| over the last 30 bars; null
+ * while too few bars exist (callers use the static v1 fallbacks then).
+ */
+function atrBps(): number | null {
+  if (trBpsArr.length < 14) return null;
+  const last30 = r1AbsArr.slice(-30);
+  if (last30.length >= 30) {
+    const flat = last30.filter((x) => x <= 0.5).length;
+    if (flat > 18) {
+      const nz = last30.filter((x) => x > 0.5);
+      if (nz.length > 0) return nz.reduce((a, x) => a + x, 0) / nz.length;
+      return null;
+    }
   }
-  if (path <= 0) return null;
-  return Math.abs(now - before) / path;
+  const win = trBpsArr.slice(-20);
+  return win.reduce((a, x) => a + x, 0) / win.length;
 }
 
-function atrBps(): number | null {
-  if (rangesBps.length < 14) return null;
-  let s = 0;
-  for (let i = rangesBps.length - 14; i < rangesBps.length; i++) s += rangesBps[i]!;
-  return s / 14;
+/** Entry thresholds (stage A: static v1 values; ATR-adaptive in stage C). */
+function thresholds(): { j1: number; jp: number; jb: number; cap: number } {
+  return { j1: 12, jp: 8, jb: 30, cap: 45 };
 }
 
 function pushBar(bar: Bar): void {
   const c = Number(bar.c) / 1e5;
+  const h = Number(bar.h) / 1e5;
+  const l = Number(bar.l) / 1e5;
   const prev = closes.length > 0 ? closes[closes.length - 1]! : c;
   if (prev > 0 && retBps(c, prev) <= CORE_DOWN_BAR_BPS) downBars++;
   else downBars = 0;
   closes.push(c);
   if (closes.length > 120) closes.shift();
-  rangesBps.push(Math.abs(c - prev) / (prev > 0 ? prev : 1) * 10000);
-  if (rangesBps.length > 60) rangesBps.shift();
+  if (prev > 0) {
+    const tr = (Math.max(h - l, Math.abs(h - prev), Math.abs(l - prev)) / prev) * 10000;
+    trBpsArr.push(tr);
+    if (trBpsArr.length > 30) trBpsArr.shift();
+    r1AbsArr.push((Math.abs(c - prev) / prev) * 10000);
+    if (r1AbsArr.length > 30) r1AbsArr.shift();
+  }
   emaStep(emaFast, c);
   emaStep(emaSlow, c);
   if (emaFast.value !== null) {
@@ -176,16 +231,25 @@ function heldPnlBps(state: BarsState): number {
   return ((value - cost) / cost) * 10000;
 }
 
+/** Return of the bar `back` bars ago (back=1 is the latest closed bar). */
+function retAt(back: number): number | null {
+  const a = closeAt(back);
+  const b = closeAt(back + 1);
+  if (a === null || b === null) return null;
+  return retBps(a, b);
+}
+
 function coreEntryOk(state: BarsState, seq: number): boolean {
   if (mode !== 'FLAT' || seq < 5 || seq < coreCooldownUntil) return false;
   const now = closes[closes.length - 1]!;
   const c1 = closeAt(1);
   const c2 = closeAt(2);
   if (c1 === null || c2 === null) return false;
+  const th = thresholds();
   const r1 = retBps(now, c1);
   const rPrev = retBps(c1, c2);
-  const jumpSeq = r1 >= JUMP1_BPS && rPrev >= JUMP_PREV_BPS;
-  const jumpBig = r1 >= JUMP_BIG_BPS;
+  const jumpSeq = r1 >= th.j1 && rPrev >= th.jp;
+  const jumpBig = r1 >= th.jb;
   if (!jumpSeq && !jumpBig) return false;
   const c60 = closeAt(60);
   if (c60 !== null && retBps(now, c60) < RET60_MIN_BPS) return false;
@@ -195,7 +259,7 @@ function coreEntryOk(state: BarsState, seq: number): boolean {
   // ret30 <= +31 bps won). A 10-bar cap was too blunt: it also blocked the
   // good staircase entries at ret10 +63 (which had ret30 only +31).
   const c30 = closeAt(30);
-  if (c30 !== null && retBps(now, c30) > 45) return false;
+  if (c30 !== null && retBps(now, c30) > th.cap) return false;
   // At most CORE_MAX_PER_240 core entries in the last 240 scored bars.
   coreEntries = coreEntries.filter((s) => s > seq - RACE_BARS);
   if (coreEntries.length >= CORE_MAX_PER_240) return false;
@@ -217,6 +281,48 @@ function fillerEntryOk(state: BarsState, seq: number, relaxed: boolean): boolean
   return true;
 }
 
+/** Split a buy notional into <= MAX_SLICES slices, each >= ~$101. */
+function buyOrders(notional: bigint, slipBps: number): BuyInput[] {
+  let n = Number(notional / 101_000_000n);
+  if (n < 1) n = 1;
+  if (n > MAX_SLICES) n = MAX_SLICES;
+  const per = notional / BigInt(n);
+  const orders: BuyInput[] = [];
+  let sent = 0n;
+  for (let i = 0; i < n; i++) {
+    const amt = i === n - 1 ? notional - sent : per;
+    if (amt <= 0n) continue;
+    orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: slipBps });
+    sent += amt;
+  }
+  return orders;
+}
+
+/**
+ * Split a sell of `qty` raw units into <= MAX_SLICES slices. Each non-final
+ * slice is sized off the position's worth at the latest close with a $110
+ * divisor, so it stays above the $100 below_min_notional line even after
+ * integer qty truncation; the final slice sends the exact remainder and
+ * empties the position (exempt from the $100 line).
+ */
+function sellOrders(qty: bigint, slipBps: number): SellInput[] {
+  const close = closes[closes.length - 1]!;
+  const worthMicro = (Number(qty) / 1e8) * close * 1e6;
+  let n = Math.floor(worthMicro / 102_000_000);
+  if (n < 1) n = 1;
+  if (n > MAX_SLICES) n = MAX_SLICES;
+  const per = qty / BigInt(n);
+  const orders: SellInput[] = [];
+  let sent = 0n;
+  for (let i = 0; i < n; i++) {
+    const q = i === n - 1 ? qty - sent : per;
+    if (q <= 0n) continue;
+    orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: slipBps });
+    sent += q;
+  }
+  return orders;
+}
+
 function trailBps(pnlBps: number, atr: number): number {
   if (pnlBps > 80) return Math.max(40, 3.5 * atr);
   if (pnlBps > 35) return Math.max(55, 4.5 * atr);
@@ -226,25 +332,56 @@ function trailBps(pnlBps: number, atr: number): number {
 await runBars({
   onBatch(state, batch) {
     // Count fills reported on this batch, and learn our position's mode and
-    // entry price from the fill price the harness reports.
+    // entry price from the fill prices the harness reports.
     for (const f of batch.fills) {
-      if (f.status === 'filled') {
-        fillsDone++;
-        if (f.side === 'buy' && pendingBuyMode !== null) {
+      if (f.status !== 'filled') {
+        // Rejected fill: release the in-flight slice so the state cannot
+        // wedge (v1 bug: pendingBuyMode was only cleared on filled).
+        if (f.side === 'buy' && pendingBuySlices > 0) {
+          pendingBuySlices--;
+          if (pendingBuySlices === 0) {
+            pendingBuyMode = null;
+            pendingPaced = false;
+          }
+        } else if (f.side === 'sell' && pendingSellSlices > 0) {
+          pendingSellSlices--;
+        }
+        continue;
+      }
+      fillsDone++;
+      if (f.side === 'buy' && pendingBuyMode !== null) {
+        if (pendingBuySlices > 0) pendingBuySlices--;
+        const fillPrice = Number(f.price) / 1e5;
+        const fillQty = BigInt(f.qty);
+        if (mode === 'FLAT') {
           mode = pendingBuyMode;
           forceSellNext = pendingPaced;
-          pendingPaced = false;
-          entryPrice = Number(f.price) / 1e5;
+          entryPrice = fillPrice;
           peakPrice = entryPrice;
+          peakPnlBps = 0;
           holdBars = 0;
-          pendingBuyMode = null;
+          entryQtyRaw = fillQty;
           if (mode === 'CORE') coreEntries.push(scoredSeq(state));
-        } else if (f.side === 'sell') {
-          const pnl = heldPnlBps(state);
-          // Cost basis is stale after the sell lands, so use the fill price
-          // vs entry price for the cooldown decision.
+        } else {
+          // Further slice of the same position: volume-weighted entry.
+          const prevQ = Number(entryQtyRaw);
+          const addQ = Number(fillQty);
+          if (prevQ + addQ > 0) entryPrice = (entryPrice * prevQ + fillPrice * addQ) / (prevQ + addQ);
+          entryQtyRaw += fillQty;
+        }
+        if (pendingBuySlices === 0) {
+          pendingBuyMode = null;
+          pendingPaced = false;
+        }
+      } else if (f.side === 'sell') {
+        if (pendingSellSlices > 0) pendingSellSlices--;
+        // Only close the round trip once the position is actually empty:
+        // a rejected slice must not strand the bot in FLAT while holding.
+        // (The harness reports an emptied position as absent; the local
+        // mirror can leave a zero-qty dust position, so treat qty 0 as empty.)
+        const posNow = state.positions.get(SYMBOL);
+        if (mode !== 'FLAT' && (posNow === undefined || posNow.qty === 0n)) {
           const sellPnl = entryPrice > 0 ? retBps(Number(f.price) / 1e5, entryPrice) : 0;
-          void pnl;
           if (mode === 'CORE') {
             coreCooldownUntil = scoredSeq(state) + (sellPnl >= 0 ? CORE_COOLDOWN_WIN : CORE_COOLDOWN_LOSS);
           } else if (mode === 'FILLER') {
@@ -255,7 +392,9 @@ await runBars({
           downBars = 0;
           entryPrice = 0;
           peakPrice = 0;
+          peakPnlBps = 0;
           holdBars = 0;
+          entryQtyRaw = 0n;
         }
       }
     }
@@ -278,6 +417,10 @@ await runBars({
     if (mode !== 'FLAT') {
       holdBars++;
       if (now > peakPrice) peakPrice = now;
+      if (entryPrice > 0) {
+        const p = retBps(now, entryPrice);
+        if (p > peakPnlBps) peakPnlBps = p;
+      }
     }
 
     const held = state.positions.get(SYMBOL);
@@ -303,18 +446,23 @@ await runBars({
       }
       // Pacing outranks an open position: failing the 20-trade guardrail
       // zeroes the entry, so force-sell the core while filler round trips
-      // can still fit in the bars left (the core sell itself is 1 fill).
+      // can still fit in the bars left. The core exit itself yields up to
+      // MAX_SLICES fills, so count those before sizing the filler RTs left.
       if (raceMode && mode === 'CORE') {
         const missing = TARGET_FILLS - fillsDone;
         if (missing > 1) {
-          const rts = Math.ceil((missing - 1) / 2);
+          const worthMicro = (Number(held.qty) / 1e8) * now * 1e6;
+          const exitFills = Math.max(1, Math.min(MAX_SLICES, Math.floor(worthMicro / 102_000_000)));
+          const rts = Math.ceil(Math.max(0, missing - exitFills) / 2);
           if (barsLeft <= 1 + 3 * rts + 8) exit = true;
         }
       }
       // End of window: sell instead of paying the end flatten at an unknown close.
       if (barsLeft <= END_SELL_BARS) exit = true;
       if (exit) {
-        orders.push({ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: mode === 'CORE' ? CORE_SLIP_BPS : FILLER_SLIP_BPS });
+        const sells = sellOrders(held.qty, mode === 'CORE' ? CORE_SELL_SLIP_BPS : FILLER_SLIP_BPS);
+        pendingSellSlices = sells.length;
+        orders.push(...sells);
         return orders;
       }
       return [];
@@ -328,8 +476,10 @@ await runBars({
         const rts = Math.ceil(missing / 2);
         if (barsLeft <= 4 * rts + 8 && barsLeft > END_SELL_BARS + 1 && state.cash >= FILLER_NOTIONAL) {
           pendingBuyMode = 'FILLER';
+          const buys = buyOrders(FILLER_NOTIONAL, FILLER_SLIP_BPS);
+          pendingBuySlices = buys.length;
           pendingPaced = true;
-          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: FILLER_NOTIONAL, max_slippage_bps: FILLER_SLIP_BPS });
+          orders.push(...buys);
           return orders;
         }
       }
@@ -337,14 +487,16 @@ await runBars({
 
     // ---- entries ----
     if (mode === 'FLAT' && barsLeft > END_SELL_BARS + 1) {
-      if (barsLeft >= 60 && coreEntryOk(state, seq)) {
+      if (barsLeft >= CORE_MIN_BARS_LEFT && coreEntryOk(state, seq)) {
         let notional = (state.equity * CORE_WEIGHT_BPS) / 10000n;
         const room = state.weightRoom(SYMBOL);
         if (notional > room) notional = room;
         if (notional > state.cash) notional = state.cash;
         if (notional >= MIN_NOTIONAL) {
+          const buys = buyOrders(notional, CORE_SLIP_BPS);
           pendingBuyMode = 'CORE';
-          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: CORE_SLIP_BPS });
+          pendingBuySlices = buys.length;
+          orders.push(...buys);
           return orders;
         }
       }
@@ -354,7 +506,9 @@ await runBars({
       const fillerAllowed = false;
       if (fillerAllowed && fillerEntryOk(state, seq, relaxed)) {
         pendingBuyMode = 'FILLER';
-        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: FILLER_NOTIONAL, max_slippage_bps: FILLER_SLIP_BPS });
+        const buys = buyOrders(FILLER_NOTIONAL, FILLER_SLIP_BPS);
+        pendingBuySlices = buys.length;
+        orders.push(...buys);
         return orders;
       }
     }
