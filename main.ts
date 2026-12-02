@@ -490,11 +490,17 @@ await runBars({
             // Stage 1: lock the floor once the trade has proved itself.
             if (grossPnl <= RATCHET_FLOOR_BPS) exit = true;
           } else {
-            // Below the ratchet arm: fast reversal exit only.
+            // Below the ratchet arm: ATR-adaptive reversal exit (v3a).
+            // Split by whether the trade ever went green: a never-green
+            // loser keeps the tight -35 bps cumulative stop (that -35 is
+            // the effective stop for failed entries); a trade that peaked
+            // >= +15 bps gets ATR room for a normal pullback.
             const c1 = closeAt(1);
             const r1 = c1 !== null ? retBps(now, c1) : 0;
-            if (r1 <= -REVERSAL_JUMP_BPS) exit = true;
-            else if (retBps(now, peakPrice) <= -REVERSAL_CUM_BPS) exit = true;
+            const revJumpBps = clamp(3.0 * atr, 28, 45);
+            const revCumBps = peakPnlBps >= 15 ? clamp(4.5 * atr, 42, 50) : 35;
+            if (r1 <= -revJumpBps) exit = true;
+            else if (retBps(now, peakPrice) <= -revCumBps) exit = true;
           }
           // Dead timeout, two stages; never when the trade is winning.
           if (!exit && holdBars >= CORE_DEAD_HOLD_1 && grossPnl < CORE_DEAD_BAND_1_BPS) exit = true;
