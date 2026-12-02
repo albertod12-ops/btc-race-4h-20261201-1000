@@ -76,15 +76,25 @@ const CORE_MAX_PER_240 = 3;
 const CORE_MIN_BARS_LEFT = 12;
 /** Do not enter a core when the 60-bar trend is down. */
 const RET60_MIN_BPS = -30;
-/** Core exits (v1 values; ratchet replaces these in stage B). */
-const CORE_MIN_HOLD = 8;
+/** Core exits (stage B: corrected ratchet + fast reversal + 2-stage dead timeout). */
+const CORE_MIN_HOLD = 5;
 const CORE_HARD_STOP_BPS = 50;
-const CORE_DEAD_HOLD = 90;
-const CORE_DEAD_BAND_BPS = 15;
+const RATCHET_ARM_BPS = 70;
+const RATCHET_FLOOR_BPS = 24;
+const RATCHET_TRAIL_ARM_BPS = 110;
+const RATCHET_TRAIL_MIN_BPS = 40;
+const RATCHET_TRAIL_ATR_MULT = 4.0;
+const REVERSAL_JUMP_BPS = 25;
+const REVERSAL_CUM_BPS = 35;
+const CORE_DEAD_HOLD_1 = 30;
+const CORE_DEAD_BAND_1_BPS = 10;
+const CORE_DEAD_HOLD_2 = 75;
+const CORE_DEAD_BAND_2_BPS = 30;
 const CORE_COOLDOWN_WIN = 6;
 const CORE_COOLDOWN_LOSS = 20;
-const CORE_DOWN_BARS_EXIT = 3;
-const CORE_DOWN_BAR_BPS = -8;
+/** Loss budget (rolling 240 bars, core only; pacing is unaffected). */
+const LOSS_BUDGET_MAX_LOSING_RT = 3;
+const LOSS_BUDGET_MAX_USD = -35;
 /** Filler exits. */
 const FILLER_TP_BPS = 25;
 const FILLER_SL_BPS = 18;
@@ -154,6 +164,11 @@ let pendingSellSlices = 0;
 let pendingPaced = false;
 /** The held filler is a pacing filler: exit on the next bar, whatever its PnL. */
 let forceSellNext = false;
+/** Loss budget state (core only; pacing is unaffected). Closed core RTs. */
+let coreRtLog: { seq: number; losing: boolean; usd: number }[] = [];
+let coreHibernated = false;
+/** Realised USD on the sells of the current round trip (vs entry price). */
+let entryRealizedUsd = 0;
 /** Raw qty units bought for the current position (for the weighted entry). */
 let entryQtyRaw = 0n;
 
@@ -241,6 +256,7 @@ function retAt(back: number): number | null {
 
 function coreEntryOk(state: BarsState, seq: number): boolean {
   if (mode !== 'FLAT' || seq < 5 || seq < coreCooldownUntil) return false;
+  if (coreHibernated) return false;
   const now = closes[closes.length - 1]!;
   const c1 = closeAt(1);
   const c2 = closeAt(2);
@@ -361,6 +377,7 @@ await runBars({
           peakPnlBps = 0;
           holdBars = 0;
           entryQtyRaw = fillQty;
+          entryRealizedUsd = 0;
           if (mode === 'CORE') coreEntries.push(scoredSeq(state));
         } else {
           // Further slice of the same position: volume-weighted entry.
@@ -375,6 +392,10 @@ await runBars({
         }
       } else if (f.side === 'sell') {
         if (pendingSellSlices > 0) pendingSellSlices--;
+        // Realised USD of this slice vs the (weighted) entry price.
+        if (entryPrice > 0) {
+          entryRealizedUsd += (Number(f.qty) / 1e8) * (Number(f.price) / 1e5 - entryPrice);
+        }
         // Only close the round trip once the position is actually empty:
         // a rejected slice must not strand the bot in FLAT while holding.
         // (The harness reports an emptied position as absent; the local
@@ -384,6 +405,17 @@ await runBars({
           const sellPnl = entryPrice > 0 ? retBps(Number(f.price) / 1e5, entryPrice) : 0;
           if (mode === 'CORE') {
             coreCooldownUntil = scoredSeq(state) + (sellPnl >= 0 ? CORE_COOLDOWN_WIN : CORE_COOLDOWN_LOSS);
+            // Loss budget, rolling 240 bars: hibernate CORE only, never the
+            // quota/pacing filler (with split fills the quota is usually
+            // already met by the time this can trigger).
+            const nowSeq = scoredSeq(state);
+            coreRtLog.push({ seq: nowSeq, losing: entryRealizedUsd < 0, usd: entryRealizedUsd });
+            coreRtLog = coreRtLog.filter((r) => r.seq > nowSeq - RACE_BARS);
+            const losing = coreRtLog.filter((r) => r.losing).length;
+            const cumUsd = coreRtLog.reduce((a, r) => a + r.usd, 0);
+            if (losing >= LOSS_BUDGET_MAX_LOSING_RT || cumUsd <= LOSS_BUDGET_MAX_USD) {
+              coreHibernated = true;
+            }
           } else if (mode === 'FILLER') {
             fillerCooldownUntil = scoredSeq(state) + FILLER_COOLDOWN;
           }
@@ -395,6 +427,7 @@ await runBars({
           peakPnlBps = 0;
           holdBars = 0;
           entryQtyRaw = 0n;
+          entryRealizedUsd = 0;
         }
       }
     }
@@ -429,15 +462,29 @@ await runBars({
     // ---- exits ----
     if (held !== undefined && mode !== 'FLAT') {
       const pnl = heldPnlBps(state);
+      const grossPnl = entryPrice > 0 ? retBps(now, entryPrice) : 0;
       let exit = false;
       if (mode === 'CORE') {
-        if (retBps(now, entryPrice) <= -CORE_HARD_STOP_BPS) exit = true;
+        if (grossPnl <= -CORE_HARD_STOP_BPS) exit = true;
         else if (holdBars >= CORE_MIN_HOLD) {
           const atr = atrBps() ?? 7.5;
-          const trail = trailBps(pnl, atr);
-          if (retBps(now, peakPrice) <= -trail) exit = true;
-          else if (holdBars >= 15 && downBars >= CORE_DOWN_BARS_EXIT) exit = true;
-          else if (holdBars >= CORE_DEAD_HOLD && pnl >= -CORE_DEAD_BAND_BPS && pnl <= CORE_DEAD_BAND_BPS) exit = true;
+          if (peakPnlBps >= RATCHET_TRAIL_ARM_BPS) {
+            // Stage 2: trail from the peak once the move is well extended.
+            const trail = Math.max(RATCHET_TRAIL_MIN_BPS, RATCHET_TRAIL_ATR_MULT * atr);
+            if (retBps(now, peakPrice) <= -trail) exit = true;
+          } else if (peakPnlBps >= RATCHET_ARM_BPS) {
+            // Stage 1: lock the floor once the trade has proved itself.
+            if (grossPnl <= RATCHET_FLOOR_BPS) exit = true;
+          } else {
+            // Below the ratchet arm: fast reversal exit only.
+            const c1 = closeAt(1);
+            const r1 = c1 !== null ? retBps(now, c1) : 0;
+            if (r1 <= -REVERSAL_JUMP_BPS) exit = true;
+            else if (retBps(now, peakPrice) <= -REVERSAL_CUM_BPS) exit = true;
+          }
+          // Dead timeout, two stages; never when the trade is winning.
+          if (!exit && holdBars >= CORE_DEAD_HOLD_1 && grossPnl < CORE_DEAD_BAND_1_BPS) exit = true;
+          if (!exit && holdBars >= CORE_DEAD_HOLD_2 && grossPnl <= CORE_DEAD_BAND_2_BPS) exit = true;
         }
       } else {
         // FILLER
